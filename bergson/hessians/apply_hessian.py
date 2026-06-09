@@ -10,6 +10,7 @@ import torch.distributed as dist
 from safetensors.torch import load_file
 from torch import Tensor
 
+from bergson.collector.collector import create_projection_matrix
 from bergson.data import create_index, load_gradients
 from bergson.hessians.sharded_computation import ShardedMul
 from bergson.utils.logger import get_logger
@@ -22,6 +23,27 @@ class EkfacConfig:
     run_path: str
     debug: bool = False
     lambda_damp_factor: float = 0.1
+
+    projection_dim: int = 0
+    """Project the IVHP output into a ``projection_dim``-square space per module
+    (matching a ``bergson build --projection_dim N`` index) so it can be
+    dot-scored against a projected corpus. ``0`` keeps the full-dimensional
+    output (the default; unchanged for existing users)."""
+
+    projection_type: str = "rademacher"
+    """Random-projection family, must match the train index
+    (``bergson build`` default is ``rademacher``). Ignored unless projecting."""
+
+    projection_config_path: str = ""
+    """Optional path to a built index directory; its ``processor_config.json``
+    is the source of truth for ``projection_dim``/``projection_type`` (and is
+    checked for unsupported ``include_bias``/``reshape_to_square``). Overrides
+    the ``projection_dim``/``projection_type`` fields above when set."""
+
+    ivhp_doc_batch: int = 0
+    """Number of documents processed at once when projecting (fused path).
+    ``0`` auto-sizes the batch to keep one module's transient full-dim IVHP
+    near ~1 GB. Has no effect on the numerical result, only on peak memory."""
 
 
 class EkfacApplicator:
@@ -80,6 +102,23 @@ class EkfacApplicator:
         mmap = load_gradients(self.gradient_path, structured=False)
         needs_cast = not np.issubdtype(mmap.dtype, np.floating)
         input_offsets = self._column_offsets(info["grad_sizes"])
+
+        # Projected mode: fuse the projection into the IVHP so the full-dim output
+        # is never stored. Handled separately to keep the full-dim path below
+        # byte-for-byte unchanged.
+        projection = self._resolve_projection()
+        if projection is not None:
+            self._compute_projected(
+                eigen_a,
+                eigen_g,
+                lambda_factor,
+                info,
+                mmap,
+                needs_cast,
+                input_offsets,
+                projection,
+            )
+            return
 
         grad_buffer = create_index(
             Path(self.cfg.run_path),
@@ -148,9 +187,7 @@ class EkfacApplicator:
             torch.cuda.synchronize()
         for k, v in transformed_gradients.items():
             start, size = output_offsets[k]
-            grad_buffer[:, start : start + size] = (
-                v.to(device="cpu").flatten(1).numpy()
-            )
+            grad_buffer[:, start : start + size] = v.to(device="cpu").flatten(1).numpy()
 
         grad_buffer.flush()
 
@@ -165,6 +202,164 @@ class EkfacApplicator:
             offsets[name] = (start, size)
             start += size
         return offsets
+
+    def _resolve_projection(self) -> dict | None:
+        """Resolve the projection settings (or ``None`` for full-dim output).
+
+        When ``projection_config_path`` is set, the train index's
+        ``processor_config.json`` is the source of truth — this is how we reuse
+        the *identical* projection ``bergson build`` applied to the corpus.
+        """
+        cfg = self.cfg
+        if cfg.projection_config_path:
+            with open(
+                os.path.join(cfg.projection_config_path, "processor_config.json")
+            ) as f:
+                pc = json.load(f)
+            dim = pc.get("projection_dim") or 0
+            ptype = pc.get("projection_type", "rademacher")
+            include_bias = pc.get("include_bias", False)
+            reshape = pc.get("reshape_to_square", False)
+        else:
+            dim = cfg.projection_dim
+            ptype = cfg.projection_type
+            include_bias = False
+            reshape = False
+
+        if not dim:
+            return None
+
+        if include_bias:
+            raise ValueError(
+                "Projected IVHP does not support an index built with "
+                "include_bias=True: the bias column changes the right projector's "
+                "shape, so the IVHP and train projections would differ and the "
+                "dot-scores would be meaningless."
+            )
+        if reshape:
+            raise ValueError(
+                "Projected IVHP does not support reshape_to_square=True indices."
+            )
+        if ptype not in ("normal", "rademacher"):
+            raise ValueError(f"Unknown projection_type: {ptype!r}")
+
+        return {"dim": int(dim), "type": ptype}
+
+    def _compute_projected(
+        self,
+        eigen_a: dict[str, Tensor],
+        eigen_g: dict[str, Tensor],
+        lambda_factor: dict[str, Tensor],
+        info: dict,
+        mmap: np.ndarray,
+        needs_cast: bool,
+        input_offsets: dict[str, tuple[int, int]],
+        projection: dict,
+    ) -> None:
+        """Fused project-after-IVHP: compute each module's full-dim IVHP in
+        memory, project it with the *same* factored projector ``bergson build``
+        used (``P_left @ IVHP @ P_right.T``), and store only the ``p*p`` result.
+
+        The full-dim IVHP is never materialized on disk, keeping per-document
+        output at projected-index scale (``p*p`` per module).
+        """
+        p = projection["dim"]
+        ptype = projection["type"]
+        num_grads = int(info["num_grads"])
+        device = torch.device(self.device)
+
+        out_grad_sizes = {name: p * p for name in eigen_a}
+        grad_buffer = create_index(
+            Path(self.cfg.run_path),
+            num_grads=num_grads,
+            grad_sizes=out_grad_sizes,
+            dtype=np.float32,
+            with_structure=False,
+        )
+        output_offsets = self._column_offsets(out_grad_sizes)
+
+        # Reuse bergson build's exact factored projectors (same md5(name/side)
+        # seed, same projection_type) so the IVHP lands in the corpus subspace.
+        projectors: dict[str, tuple[Tensor, Tensor, int, int, int, int]] = {}
+        max_grad_dim = 1
+        for name in eigen_a:
+            o_dim, i_dim = eigen_g[name].shape[1], eigen_a[name].shape[1]
+            if name not in input_offsets:
+                raise KeyError(
+                    f"Module '{name}' has EK-FAC factors but is absent from the "
+                    f"gradient index at {self.gradient_path}."
+                )
+            start, size = input_offsets[name]
+            if size != o_dim * i_dim:
+                raise ValueError(
+                    f"Gradient index module '{name}' stores {size} values per "
+                    f"document but the EK-FAC factors require the full "
+                    f"{o_dim}x{i_dim}={o_dim * i_dim}. apply_hessian needs a "
+                    "full-dimensional gradient index (build with "
+                    "--projection_dim 0), not a projected one."
+                )
+            p_left = create_projection_matrix(
+                f"{name}/left", p, o_dim, torch.float32, device, ptype
+            )
+            p_right = create_projection_matrix(
+                f"{name}/right", p, i_dim, torch.float32, device, ptype
+            )
+            projectors[name] = (p_left, p_right, start, size, o_dim, i_dim)
+            max_grad_dim = max(max_grad_dim, o_dim * i_dim)
+
+        # Auto-size the document batch to keep one module's transient full-dim
+        # IVHP near ~1 GB (fp32). Batching is numerically transparent: the IVHP
+        # is independent per document.
+        batch = self.cfg.ivhp_doc_batch or max(1, 1_000_000_000 // (max_grad_dim * 4))
+
+        self.logger.info(
+            f"Computing projected (dim={p}) IVHP for {num_grads} queries "
+            f"in batches of {batch}..."
+        )
+
+        for b0 in range(0, num_grads, batch):
+            rows = slice(b0, min(b0 + batch, num_grads))
+            for name, (
+                p_left,
+                p_right,
+                start,
+                size,
+                o_dim,
+                i_dim,
+            ) in projectors.items():
+                sliced = mmap[rows, start : start + size]
+                if needs_cast:
+                    sliced = sliced.astype(np.float32)
+                g = (
+                    torch.from_numpy(np.ascontiguousarray(sliced))
+                    .to(device=device, dtype=torch.float32)
+                    .view(-1, o_dim, i_dim)
+                )
+                # IVHP: G' = Q_S^T @ (G @ Q_A), then / damped lambda (same ops as
+                # the full-dim path, one module at a time).
+                t = self.sharded_computer._matmul(vector_nsa=g, matrix_cb=eigen_a[name])
+                t = self.sharded_computer._matmul(
+                    vector_nsa=t.transpose(-2, -1), matrix_cb=eigen_g[name]
+                ).transpose(-2, -1)
+                self.sharded_computer._hadamard(
+                    matrix_noi=t,
+                    lambda_ci=lambda_factor[name],
+                    lambda_damp_factor=self.cfg.lambda_damp_factor,
+                )
+                # Factored projection: P_left @ IVHP @ P_right.T -> [b, p, p].
+                projected = (p_left @ t @ p_right.T).flatten(1)
+                out_start, out_size = output_offsets[name]
+                grad_buffer[rows, out_start : out_start + out_size] = projected.to(
+                    device="cpu"
+                ).numpy()
+                del g, t, projected
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        grad_buffer.flush()
+        self.logger.info(
+            f"Saved projected (dim={p}) IVHP gradients to {self.cfg.run_path}"
+        )
 
 
 if __name__ == "__main__":

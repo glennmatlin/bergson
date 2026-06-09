@@ -10,12 +10,14 @@ The applicator runs on CPU (``world_size == 1``), so no GPU is required.
 
 import json
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pytest
 import torch
 from safetensors.torch import save_file
 
+from bergson.collector.collector import create_projection_matrix
 from bergson.data import create_index, load_gradients
 from bergson.hessians.apply_hessian import EkfacApplicator, EkfacConfig
 
@@ -108,9 +110,7 @@ def test_apply_hessian_matches_reference_and_round_trips(tmp_path: Path):
     grad_path = tmp_path / "index"
     out_path = tmp_path / "ivhp"
 
-    eigen_a, eigen_g, lam, grad_sizes, rng = _write_factors(
-        factor_path, shapes, seed=0
-    )
+    eigen_a, eigen_g, lam, grad_sizes, rng = _write_factors(factor_path, shapes, seed=0)
 
     # Flat input gradient index (full O*I per module), filled with random grads.
     total_dim = sum(grad_sizes.values())
@@ -186,5 +186,194 @@ def test_apply_hessian_rejects_projected_index(tmp_path: Path):
                 hessian_method_path=str(factor_path),
                 gradient_path=str(grad_path),
                 run_path=str(out_path),
+            )
+        ).compute_ivhp_sharded()
+
+
+# ── Projected IVHP output (corpus-scale stage C) ─────────────────────────────
+
+
+def _fill_full_index(grad_path: Path, grad_sizes: dict, num_grads: int, rng):
+    """Allocate a flat full-dim gradient index and fill it with random values."""
+    total = sum(grad_sizes.values())
+    buf = create_index(
+        grad_path,
+        num_grads=num_grads,
+        grad_sizes=grad_sizes,
+        dtype=np.float32,
+        with_structure=False,
+    )
+    data = rng.standard_normal((num_grads, total)).astype(np.float32)
+    buf[:] = data
+    buf.flush()
+    return data
+
+
+def _project_full_dim(
+    full: np.ndarray,
+    shapes: dict,
+    p: int,
+    proj_type: Literal["normal", "rademacher"] = "rademacher",
+) -> np.ndarray:
+    """Project a flat full-dim [N, sum(O*I)] array with bergson build's projectors."""
+    cpu = torch.device("cpu")
+    cols, off = [], 0
+    for name, (o, i) in shapes.items():
+        block = torch.from_numpy(full[:, off : off + o * i].copy()).reshape(-1, o, i)
+        p_left = create_projection_matrix(
+            f"{name}/left", p, o, torch.float32, cpu, proj_type
+        )
+        p_right = create_projection_matrix(
+            f"{name}/right", p, i, torch.float32, cpu, proj_type
+        )
+        cols.append((p_left @ block @ p_right.T).reshape(full.shape[0], p * p).numpy())
+        off += o * i
+    return np.concatenate(cols, axis=1)
+
+
+def test_projected_ivhp_uses_identical_build_projection(tmp_path: Path):
+    """Criterion #2: apply_hessian's projection == bergson build's projection,
+    applied to the same full-dim IVHP (byte-for-byte the same projectors)."""
+    shapes = {"layer.0": (5, 7), "layer.1": (4, 6)}
+    p, num = 3, 6
+    factor_path, grad_path = tmp_path / "kfac", tmp_path / "index"
+    ea, eg, lam, gs, rng = _write_factors(factor_path, shapes, seed=2)
+    _fill_full_index(grad_path, gs, num, rng)
+
+    # Full-dim IVHP, then project it externally with build's create_projection_matrix.
+    EkfacApplicator(
+        EkfacConfig(
+            hessian_method_path=str(factor_path),
+            gradient_path=str(grad_path),
+            run_path=str(tmp_path / "ivhp_full"),
+            lambda_damp_factor=0.1,
+        )
+    ).compute_ivhp_sharded()
+    ivhp_full = np.asarray(
+        load_gradients(tmp_path / "ivhp_full", structured=False)
+    ).copy()
+    expected = _project_full_dim(ivhp_full, shapes, p)
+
+    # Projected IVHP straight from apply_hessian.
+    EkfacApplicator(
+        EkfacConfig(
+            hessian_method_path=str(factor_path),
+            gradient_path=str(grad_path),
+            run_path=str(tmp_path / "ivhp_proj"),
+            lambda_damp_factor=0.1,
+            projection_dim=p,
+        )
+    ).compute_ivhp_sharded()
+    got = np.asarray(load_gradients(tmp_path / "ivhp_proj", structured=False)).copy()
+
+    assert got.shape == (num, len(shapes) * p * p)
+    torch.testing.assert_close(
+        torch.from_numpy(got), torch.from_numpy(expected), rtol=1e-5, atol=1e-6
+    )
+
+
+def test_projected_ivhp_preserves_influence_ranking(tmp_path: Path):
+    """Criterion #1: projected-IVHP dot-score tracks full-dim-IVHP dot-score."""
+    from scipy.stats import spearmanr
+
+    shapes = {"m0": (64, 64), "m1": (64, 64), "m2": (64, 64)}
+    p, n_q, n_t = 16, 8, 50
+    factor_path, q_path = tmp_path / "kfac", tmp_path / "query_index"
+    ea, eg, lam, gs, rng = _write_factors(factor_path, shapes, seed=3)
+    _fill_full_index(q_path, gs, n_q, rng)
+
+    # IVHP(query) full-dim and projected, from the same query index.
+    EkfacApplicator(
+        EkfacConfig(
+            hessian_method_path=str(factor_path),
+            gradient_path=str(q_path),
+            run_path=str(tmp_path / "ivhp_full"),
+            lambda_damp_factor=0.1,
+        )
+    ).compute_ivhp_sharded()
+    ivhp_full = np.asarray(
+        load_gradients(tmp_path / "ivhp_full", structured=False)
+    ).copy()
+
+    EkfacApplicator(
+        EkfacConfig(
+            hessian_method_path=str(factor_path),
+            gradient_path=str(q_path),
+            run_path=str(tmp_path / "ivhp_proj"),
+            lambda_damp_factor=0.1,
+            projection_dim=p,
+        )
+    ).compute_ivhp_sharded()
+    ivhp_proj = np.asarray(
+        load_gradients(tmp_path / "ivhp_proj", structured=False)
+    ).copy()
+
+    # Plant real influence structure: each train doc is a random linear
+    # combination of the queries' IVHP directions plus a little noise. The true
+    # influence <IVHP_q, train_t> is then dominated by the combination weights
+    # (well above the JL noise floor), so there is a meaningful ranking to
+    # preserve -- unlike independent random gradients, whose influence is pure
+    # near-orthogonal noise that no inner-product-preserving sketch can recover.
+    weights = rng.standard_normal((n_t, n_q)).astype(np.float32)
+    train_full = weights @ ivhp_full
+    train_full += 0.05 * rng.standard_normal(train_full.shape).astype(np.float32)
+    train_proj = _project_full_dim(train_full, shapes, p)
+
+    s_full = ivhp_full @ train_full.T  # [n_q, n_t]  true EK-FAC influence
+    s_proj = ivhp_proj @ train_proj.T  # projected influence
+    rho = spearmanr(s_full.flatten(), s_proj.flatten()).statistic
+    assert rho > 0.9, f"projected dot-score rank corr too low: {rho:.3f}"
+
+
+def test_projected_ivhp_output_dimensions(tmp_path: Path):
+    """Criterion #3: per-doc output is projected-index size (p*p/module), not full."""
+    p, num = 16, 2
+    factor_path, grad_path = tmp_path / "kfac", tmp_path / "index"
+    shapes = {"a": (40, 50), "b": (30, 60)}
+    ea, eg, lam, gs, rng = _write_factors(factor_path, shapes, seed=4)
+    _fill_full_index(grad_path, gs, num, rng)
+    EkfacApplicator(
+        EkfacConfig(
+            hessian_method_path=str(factor_path),
+            gradient_path=str(grad_path),
+            run_path=str(tmp_path / "out"),
+            lambda_damp_factor=0.1,
+            projection_dim=p,
+        )
+    ).compute_ivhp_sharded()
+    with open(tmp_path / "out" / "info.json") as f:
+        info = json.load(f)
+    assert all(sz == p * p for sz in info["grad_sizes"].values())
+    full_per_doc = sum(o * i for o, i in shapes.values())
+    proj_per_doc = len(shapes) * p * p
+    assert proj_per_doc < full_per_doc  # strictly smaller than full-dim
+
+
+def test_projected_ivhp_rejects_include_bias_index(tmp_path: Path):
+    """A projection config built with include_bias is refused (projector mismatch)."""
+    shapes = {"layer.0": (5, 7)}
+    factor_path, grad_path = tmp_path / "kfac", tmp_path / "index"
+    ea, eg, lam, gs, rng = _write_factors(factor_path, shapes, seed=5)
+    _fill_full_index(grad_path, gs, 2, rng)
+
+    proc_dir = tmp_path / "proc"
+    proc_dir.mkdir()
+    with open(proc_dir / "processor_config.json", "w") as f:
+        json.dump(
+            {
+                "projection_dim": 3,
+                "projection_type": "rademacher",
+                "include_bias": True,
+                "reshape_to_square": False,
+            },
+            f,
+        )
+    with pytest.raises(ValueError, match="include_bias"):
+        EkfacApplicator(
+            EkfacConfig(
+                hessian_method_path=str(factor_path),
+                gradient_path=str(grad_path),
+                run_path=str(tmp_path / "out"),
+                projection_config_path=str(proc_dir),
             )
         ).compute_ivhp_sharded()
