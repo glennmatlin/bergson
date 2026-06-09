@@ -19,6 +19,7 @@ from safetensors.torch import save_file
 
 from bergson.collector.collector import create_projection_matrix
 from bergson.data import create_index, load_gradients
+from bergson.gradients import GradientProcessor
 from bergson.hessians.apply_hessian import EkfacApplicator, EkfacConfig
 
 # Overflow threshold is sum(grad_sizes) > 2**31 / itemsize ~= 537M float32 elems.
@@ -347,6 +348,39 @@ def test_projected_ivhp_output_dimensions(tmp_path: Path):
     full_per_doc = sum(o * i for o, i in shapes.values())
     proj_per_doc = len(shapes) * p * p
     assert proj_per_doc < full_per_doc  # strictly smaller than full-dim
+
+
+def test_apply_hessian_output_is_self_contained_index(tmp_path: Path):
+    """Both modes write an identity processor so the output loads as an index
+    with zero files copied from another index (``GradientProcessor.load``
+    requires ``processor_config.json``, ``normalizers.pth``, and the
+    preconditioner files; downstream ``Attributor`` calls it unconditionally).
+    """
+    shapes = {"layer.0": (5, 7), "layer.1": (4, 6)}
+    p = 3
+    factor_path, grad_path = tmp_path / "kfac", tmp_path / "index"
+    ea, eg, lam, gs, rng = _write_factors(factor_path, shapes, seed=6)
+    _fill_full_index(grad_path, gs, 2, rng)
+
+    for run, dim in (("full", 0), ("proj", p)):
+        out_path = tmp_path / run
+        EkfacApplicator(
+            EkfacConfig(
+                hessian_method_path=str(factor_path),
+                gradient_path=str(grad_path),
+                run_path=str(out_path),
+                projection_dim=dim,
+            )
+        ).compute_ivhp_sharded()
+
+        processor = GradientProcessor.load(out_path)
+        # Identity: no normalizer/preconditioner state ever re-transforms the
+        # stored IVHP gradients; the config only records the baked-in projection.
+        assert not processor.normalizers
+        assert not processor.preconditioners
+        assert not processor.preconditioners_eigen
+        assert processor.projection_dim == (p if dim else None)
+        assert processor.projection_type == "rademacher"
 
 
 def test_projected_ivhp_rejects_include_bias_index(tmp_path: Path):
