@@ -12,6 +12,7 @@ from torch import Tensor
 
 from bergson.collector.collector import create_projection_matrix
 from bergson.data import create_index, load_gradients
+from bergson.gradients import GradientProcessor
 from bergson.hessians.sharded_computation import ShardedMul
 from bergson.utils.logger import get_logger
 
@@ -190,6 +191,7 @@ class EkfacApplicator:
             grad_buffer[:, start : start + size] = v.to(device="cpu").flatten(1).numpy()
 
         grad_buffer.flush()
+        self._save_identity_processor(projection=None)
 
         self.logger.info(f"Saved IVHP gradients to {self.cfg.run_path}")
 
@@ -202,6 +204,21 @@ class EkfacApplicator:
             offsets[name] = (start, size)
             start += size
         return offsets
+
+    def _save_identity_processor(self, projection: dict | None) -> None:
+        """Write an identity ``GradientProcessor`` next to the IVHP gradients so
+        the output is a self-contained, loadable index (``GradientProcessor.load``
+        requires ``processor_config.json``, ``normalizers.pth``, and the
+        preconditioner files). The stored gradients are already fully
+        transformed, so no normalizer or preconditioner state applies; the
+        config records only the projection baked into them.
+        """
+        if self.rank != 0:
+            return
+        GradientProcessor(
+            projection_dim=projection["dim"] if projection else None,
+            projection_type=projection["type"] if projection else "rademacher",
+        ).save(Path(self.cfg.run_path))
 
     def _resolve_projection(self) -> dict | None:
         """Resolve the projection settings (or ``None`` for full-dim output).
@@ -357,6 +374,7 @@ class EkfacApplicator:
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         grad_buffer.flush()
+        self._save_identity_processor(projection)
         self.logger.info(
             f"Saved projected (dim={p}) IVHP gradients to {self.cfg.run_path}"
         )
